@@ -1,10 +1,10 @@
 {
     "name": "@ubichill/video-player",
-    "version": "4.1.0",
+    "version": "5.0.0",
     "private": true,
     "homepage": "https://ieyoukan.github.io/ubichill-videoplayer",
     "ubichill": {
-        "description": "YouTube の動画・ライブ・音声を、部屋のみんなで同じ位置で再生します。動画はワールドの core:media に映します。スクリーン・操作バー・プレイリスト・検索をつないだプレハブで、まとめて置けます。",
+        "description": "YouTube の動画・ライブ・音声や動画ファイルを、部屋のみんなで同じ位置で再生します。スクリーンだけを置けば、タップして出るリンクから URL を入れて見られます。スクリーン・操作バー・プレイリスト・検索をつないだプレハブで、まとめても置けます。",
         "thumbnail": "previews/thumbnail.svg"
     },
     "packageManager": "pnpm@10.33.2",

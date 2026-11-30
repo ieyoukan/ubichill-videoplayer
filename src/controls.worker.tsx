@@ -2,14 +2,14 @@
  * video-player:controls Worker — 再生制御の中枢。
  *
  * 再生位置と再生状態は Host の MediaState / Server timeline を正本とする。
- * controls 自身は時計を進めず、UI intent を Ubi.media に渡すだけ。
+ * controls 自身は時計を進めず、UI intent をスクリーンへ送るだけ。
  *
- * 動画は参照フィールド `screen` が指す core:media（ワールドに置いた動画面）に描く。
- * フィールド名 `screen` をそのまま Ubi.media の targetId に使う。
+ * 動画は参照フィールド `screen` が指すスクリーン（video-player:screen）が自分の枠に描く。
+ * controls は再生の指示（vp:screen:*）を送り、スクリーンが返す状態（vp:screen:state）で UI を描く。
  * トラックは参照フィールド `playlist` が指すプレイリストに問い合わせる。
  */
 
-import type { ComponentConfig, MediaSource, MediaState } from 'ubichill';
+import type { ComponentConfig, MediaPresentation, MediaState } from 'ubichill';
 import { VPEvents, VPRoute } from './events';
 
 export const config: ComponentConfig = {
@@ -17,14 +17,14 @@ export const config: ComponentConfig = {
     watchEntityTypes: ['video-player:controls'],
     watchScope: 'entity',
     defaultTransform: { x: 0, y: 370, z: 198, w: 640, h: 60 },
-    capabilities: ['event:emit', 'media:control', 'net:fetch', 'scene:read', 'scene:update', 'ui:render'],
+    capabilities: ['event:emit', 'net:fetch', 'scene:read', 'scene:update', 'ui:render'],
     dataFields: {
         screen: {
             type: 'entityRef',
-            component: 'core:media',
+            component: 'video-player:screen',
             required: true,
             label: 'スクリーン',
-            help: '動画を映す場所（core:media を持つ Entity）',
+            help: '動画を映すスクリーン（video-player:screen を持つ Entity）',
         },
         playlist: {
             type: 'entityRef',
@@ -36,9 +36,6 @@ export const config: ComponentConfig = {
     },
 };
 
-/** 参照フィールド `screen`（core:media）。Ubi.media の targetId。 */
-const SCREEN = 'screen';
-
 import {
     AudioOnlyIcon,
     PauseIcon,
@@ -49,13 +46,12 @@ import {
     SkipNextIcon,
     SkipPrevIcon,
     VideoIcon,
-    VolumeHighIcon,
-    VolumeLowIcon,
-    VolumeMediumIcon,
-    VolumeMuteIcon,
+    VolumeIcon,
 } from './icons';
-import { formatTime } from './lib/playback';
-import { errorMessageOf, serviceFetch } from './lib/serviceApi';
+import { youtubeMediaId } from './lib/descriptor';
+import { formatTime, isMediaPlaying, mediaErrorText, mediaPosition, togglePlayback } from './lib/playback';
+import { resolveYouTube } from './lib/resolve';
+import { errorMessageOf } from './lib/serviceApi';
 import { extractVideoId, thumbnailUrl } from './lib/youtube';
 import type { LoopMode, Track } from './types';
 
@@ -86,33 +82,16 @@ const state = Ubi.state.define({
 });
 
 // ── ヘルパー ────────────────────────────────────────
-function currentTime(): number {
-    const media = state.local.mediaState;
-    return media?.timelineTime ?? media?.currentTime ?? 0;
-}
-
-function isMediaPlaying(media: MediaState | null): boolean {
-    if (!media) return false;
-    if (media.status === 'playing' || media.status === 'buffering') return true;
-    return media.status === 'seeking' && media.timeline?.phase === 'playing';
-}
-
-interface PlaybackDescriptor {
-    source: MediaSource;
-}
-
 function apiBase(): string {
     return state.local.apiBase.trim().replace(/\/$/, '') || DEFAULT_API_BASE;
 }
 
-function resolvePath(track: Track): string {
-    const presentation = state.local.audioOnly ? 'audio' : 'video';
-    return `/resolve/${extractVideoId(track.id)}?mode=${track.mode}&presentation=${presentation}`;
+function presentation(): MediaPresentation {
+    return state.local.audioOnly ? 'audio' : 'video';
 }
 
 function mediaIdFor(track: Track): string {
-    const presentation = state.local.audioOnly ? 'audio' : 'video';
-    return `youtube:${track.mode}:${presentation}:${extractVideoId(track.id)}`;
+    return youtubeMediaId(track.mode, presentation(), extractVideoId(track.id));
 }
 
 let loadRequestRevision = 0;
@@ -125,24 +104,10 @@ async function loadCurrentTrack(): Promise<void> {
         state.local.errorMessage = '';
     });
     try {
-        const base = apiBase();
-        const response = await serviceFetch(base, resolvePath(track));
+        const kind = presentation();
+        const source = await resolveYouTube(apiBase(), extractVideoId(track.id), track.mode, kind);
         if (revision !== loadRequestRevision || state.local.currentTrack?.id !== track.id) return;
-        if (!response.ok) throw new Error('resolve request failed');
-        const descriptor = JSON.parse(response.body) as PlaybackDescriptor;
-        const expectedOrigin = new URL(base).origin;
-        const sourceOrigin = new URL(descriptor.source.url).origin;
-        const sourceType = descriptor.source.type;
-        if (
-            (sourceType !== 'hls' && sourceType !== 'file') ||
-            descriptor.source.id !== mediaIdFor(track) ||
-            sourceOrigin !== expectedOrigin
-        ) {
-            throw new Error('invalid playback descriptor');
-        }
-        const presentation = state.local.audioOnly ? 'audio' : 'video';
-        Ubi.media.setVisible(presentation === 'video', SCREEN);
-        Ubi.media.load({ targetId: SCREEN, source: descriptor.source, presentation, sync: 'shared' });
+        VPEvents.emit('vp:screen:load', { source, presentation: kind }, VPRoute.screen);
     } catch (error) {
         if (revision !== loadRequestRevision || state.local.currentTrack?.id !== track.id) return;
         state.batch(() => {
@@ -152,15 +117,32 @@ async function loadCurrentTrack(): Promise<void> {
     }
 }
 
+// ── スクリーンへの指示 ───────────────────────────────
+const screen = {
+    play: (): void => VPEvents.emit('vp:screen:play', {}, VPRoute.screen),
+    pause: (): void => VPEvents.emit('vp:screen:pause', {}, VPRoute.screen),
+    seek: (time: number): void => VPEvents.emit('vp:screen:seek', { time }, VPRoute.screen),
+    volume: (volume: number): void => VPEvents.emit('vp:screen:volume', { volume }, VPRoute.screen),
+    visible: (visible: boolean): void => VPEvents.emit('vp:screen:visible', { visible }, VPRoute.screen),
+};
+
+/** このスクリーンを操作すると知らせ、利用者の音量と畳むかを渡す（起動時と、スクリーンが後から起動したとき）。 */
+function attachScreen(): void {
+    VPEvents.emit('vp:screen:attach', {}, VPRoute.screen);
+    screen.volume(state.local.myVolume);
+    screen.visible(!state.local.audioOnly);
+}
+
 // ── UI アクション ──────────────────────────────────
 const onSeek = (time: number): void => {
-    Ubi.media.seek(time, SCREEN);
+    if (Number.isFinite(time)) screen.seek(time);
 };
 const onPlayToggle = (): void => {
-    const media = state.local.mediaState;
-    const playing = isMediaPlaying(media);
-    if (playing) Ubi.media.pause(SCREEN);
-    else Ubi.media.play(SCREEN);
+    for (const step of togglePlayback(state.local.mediaState)) {
+        if (step.kind === 'play') screen.play();
+        else if (step.kind === 'pause') screen.pause();
+        else screen.seek(step.time);
+    }
 };
 const onPrev = (): void => {
     VPEvents.emit('vp:track:prev', {}, VPRoute.playlist);
@@ -182,23 +164,24 @@ const onAudioOnlyToggle = (): void => {
 };
 
 // ── 副作用のみ。描画は state 読み取りによる自動追跡に任せる ──
-state.onChange('audioOnly', () => void loadCurrentTrack());
-state.onChange('myVolume', (v) => Ubi.media.setVolume(v, SCREEN));
+state.onChange('audioOnly', (audioOnly) => {
+    screen.visible(!audioOnly);
+    void loadCurrentTrack();
+});
+state.onChange('myVolume', (v) => screen.volume(v));
 
 // ── レンダリング（自動追跡: MediaState 通知で再描画） ─────
 export default function ControlsView() {
     const track = state.local.currentTrack;
     const media = state.local.mediaState;
     const thumb = track ? thumbnailUrl(track.id) : '';
-    const ct = currentTime();
+    const ct = mediaPosition(media);
     const duration = media?.duration ?? 0;
     const progress = duration > 0 ? (ct / duration) * 100 : 0;
     const isLive = media?.isLive ?? track?.mode === 'live';
     const isLoading = state.local.isLoading || media?.status === 'loading';
-    const errorMessage = media?.error?.message || state.local.errorMessage;
+    const errorMessage = mediaErrorText(media?.error) || state.local.errorMessage;
     const volume = state.local.myVolume;
-    const VolumeIcon =
-        volume === 0 ? VolumeMuteIcon : volume < 0.3 ? VolumeLowIcon : volume < 0.7 ? VolumeMediumIcon : VolumeHighIcon;
     const LoopIconComp = state.local.loop === 'one' ? RepeatOneIcon : RepeatIcon;
     const isPlaying = isMediaPlaying(media);
     const empty = state.local.totalTracks === 0;
@@ -356,7 +339,7 @@ export default function ControlsView() {
                             alignItems: 'center',
                         }}
                     >
-                        <VolumeIcon size={16} />
+                        <VolumeIcon volume={volume} size={16} />
                     </span>
                     <input
                         type="range"
@@ -445,8 +428,7 @@ VPEvents.on('vp:track:current', ({ track, index, total }) => {
 let handledEndedRevision = 0;
 /** 自動再生を済ませた読み込み（同じ読み込みで二度再生しない）。 */
 let autoplayedLoadId: string | null = null;
-VPEvents.on('media:stateChange', (mediaState) => {
-    if (mediaState.targetId !== SCREEN) return;
+VPEvents.on('vp:screen:state', (mediaState) => {
     const track = state.local.currentTrack;
     if (track && mediaState.source?.id && mediaState.source.id !== mediaIdFor(track)) return;
     state.batch(() => {
@@ -463,7 +445,7 @@ VPEvents.on('media:stateChange', (mediaState) => {
         mediaState.loadId !== autoplayedLoadId
     ) {
         autoplayedLoadId = mediaState.loadId;
-        Ubi.media.play(SCREEN);
+        screen.play();
     }
     const timeline = mediaState.timeline;
     if (
@@ -477,15 +459,21 @@ VPEvents.on('media:stateChange', (mediaState) => {
 });
 
 VPEvents.on('vp:playback:stop', () => {
-    Ubi.media.pause(SCREEN);
-    Ubi.media.seek(0, SCREEN);
+    screen.pause();
+    screen.seek(0);
 });
 
 VPEvents.on('vp:track:replay', () => {
-    Ubi.media.seek(0, SCREEN);
-    Ubi.media.play(SCREEN);
+    screen.seek(0);
+    screen.play();
 });
 
-Ubi.media.setVolume(state.local.myVolume, SCREEN);
+// スクリーンが後から起動した（または作り直された）: 操作することと今のトラックを送り直す
+VPEvents.on('vp:screen:ready', () => {
+    attachScreen();
+    void loadCurrentTrack();
+});
+
+attachScreen();
 // プレイリストより後に起動したときのために、現トラックを問い合わせる
 VPEvents.emit('vp:track:request', {}, VPRoute.playlist);

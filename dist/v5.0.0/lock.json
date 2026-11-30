@@ -1,0 +1,50 @@
+{
+  "id": "video-player",
+  "version": "5.0.0",
+  "manifestIntegrity": "sha256-pT9vs6PP5/HTikOdKrrp8bFg6euD/5zbm6AXN7rLu6s=",
+  "components": {
+    "video-player:controls": {
+      "workerUrl": "./controls/index.7fab1d95.js",
+      "integrity": "sha256-f6sdlXvY518cJpfc3r/26GSq7UzXRUkGPIotoTikpSU=",
+      "capabilities": [
+        "event:emit",
+        "net:fetch",
+        "scene:read",
+        "scene:update",
+        "ui:render"
+      ]
+    },
+    "video-player:playlist": {
+      "workerUrl": "./playlist/index.f8e15cba.js",
+      "integrity": "sha256-+OFcutxHGbgVml6ZX4xCSYlVrT5HGw6aEouaTjtANQw=",
+      "capabilities": [
+        "event:emit",
+        "scene:read",
+        "scene:update",
+        "ui:render"
+      ]
+    },
+    "video-player:screen": {
+      "workerUrl": "./screen/index.fae974c5.js",
+      "integrity": "sha256-+ul0xR3HcrZllS+R3cDu3r9dyRRNzTF/IiTvUZUTRjk=",
+      "capabilities": [
+        "event:emit",
+        "media:control",
+        "net:fetch",
+        "scene:read",
+        "scene:update",
+        "ui:render"
+      ]
+    },
+    "video-player:search": {
+      "workerUrl": "./search/index.4c83dadc.js",
+      "integrity": "sha256-TIPa3AnaE4lu0FkdoT6AWZFpgm6eidtpjP7hwFGSX3w=",
+      "capabilities": [
+        "event:emit",
+        "net:fetch",
+        "scene:read",
+        "ui:render"
+      ]
+    }
+  }
+}

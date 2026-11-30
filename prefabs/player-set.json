@@ -1,12 +1,12 @@
 {
     "name": "動画プレイヤー",
-    "description": "動画を映すスクリーン（core:media）と、操作バー・プレイリスト・検索のセット。参照はつないであるので、置けばそのまま検索して再生できる。",
+    "description": "動画を映すスクリーンと、操作バー・プレイリスト・検索のセット。参照はつないであるので、置けばそのまま検索して再生できる。",
     "thumbnail": "previews/player-set.svg",
     "entities": [
         {
             "id": "screen",
             "transform": { "x": 0, "y": 0, "z": 2, "w": 960, "h": 540, "scale": 1, "rotation": 0 },
-            "components": [{ "type": "core:media", "data": { "fit": "contain" } }],
+            "components": [{ "type": "video-player:screen", "data": {} }],
             "tags": [],
             "children": []
         },

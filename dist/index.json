@@ -2,13 +2,23 @@
   {
     "id": "video-player",
     "name": "video-player",
-    "version": "4.1.0",
+    "version": "5.0.0",
     "components": [
       "video-player:controls",
       "video-player:playlist",
+      "video-player:screen",
       "video-player:search"
     ],
     "versions": [
+      {
+        "version": "5.0.0",
+        "components": [
+          "video-player:controls",
+          "video-player:playlist",
+          "video-player:screen",
+          "video-player:search"
+        ]
+      },
       {
         "version": "4.1.0",
         "components": [
