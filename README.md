@@ -86,12 +86,16 @@ initialEntities:
 - 画面をタップすると操作バー（再生・停止、シーク、時間、音量）が出る。数秒操作しないと隠れ、もう一度タップしても隠れる。
 - 操作バーの左端のリンクから URL を入れると、その動画を部屋のみんなで同じ位置で見る。再生・停止・シークも全員にそろう。
 - 読める URL: YouTube（`watch?v=`・`youtu.be`・`/live/`・`/shorts/`・`/embed/`・動画 ID）と、https の動画ファイル・HLS（`.mp4`・`.webm`・`.m3u8` など）。
-  YouTube は controls と同じく動画サービス（API ベース URL）を通す。`watch?v=` のライブ配信は、入れたときにサービスの `/info` で見分ける。
+  YouTube は controls と同じく動画サービス（API ベース URL）を通す。ライブ配信かは、入れたときにサービスの `/info` で確かめる
+  （`watch?v=` のライブ配信はライブとして、`/live/` の URL でも終わった配信のアーカイブは動画として読む）。
 - 動画ファイルはサービスを通さず、ブラウザが直接読む。初めてのドメインは、利用者それぞれが Host の確認で通信を許可する。
 - 入れた URL は data の `url` に `https://youtu.be/<ID>`・`https://www.youtube.com/live/<ID>`・動画ファイルの URL の形で残り、
   あとから入った人も同じ動画を同じ位置で見る。World Editor の Inspector でも書ける（ライブ配信は `/live/` の形で書く）。
 - 音量は利用者ごと。
 - controls から参照されると、スクリーンは controls の指示で映すだけになり、自分の操作バーとリンクは出さない（`url` は使わない）。
+  どちらで動くかはワールドの配線で決める（自分を `screen` で指す `video-player:controls` がシーンにあるか）。
+  controls を消す・別のスクリーンへ付け替えると、映していた動画を止めて単体に戻る（部屋の再生位置は書き換えない）。
+  そのためスクリーンは `watchScope: 'world'` で `video-player:controls` を見る。
 
 ### 4.x からの移行（5.0.0）
 

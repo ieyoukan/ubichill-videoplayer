@@ -8,6 +8,9 @@
  * - セット: controls が参照フィールド `screen` でこのスクリーンを指すと、controls の指示（vp:screen:*）で映し、
  *   状態を参照している controls へ返す。自分の操作バーとリンクは出さない。
  *
+ * どちらで動くかは、指示が届くかどうか（起動の順・タブの裏での遅れ）ではなく、シーンの配線で決める。
+ * 自分を `screen` で指す controls がいればセット、いなければ単体。controls が消えたら単体に戻る。
+ *
  * 2 つは別の <video>（`set` と `link`）に描く。共有タイムラインは <video> ごとなので、単体で入れた URL と
  * controls のトラックがタイムラインを取り合わない（遅れて入った人の読み込みで、部屋の再生が先頭に戻らない）。
  */
@@ -18,20 +21,24 @@ import { VPEvents, VPRoute } from './events';
 export const config: ComponentConfig = {
     thumbnail: 'previews/screen.svg',
     mediaTargets: ['set', 'link'],
-    watchEntityTypes: ['video-player:screen'],
-    watchScope: 'entity',
+    // 先頭は自分の state。自分を指す controls はワールドのどこにでも置けるので world で見る
+    watchEntityTypes: ['video-player:screen', 'video-player:controls'],
+    watchScope: 'world',
     defaultTransform: { x: 0, y: 0, z: 2, w: 640, h: 360 },
     capabilities: ['event:emit', 'media:control', 'net:fetch', 'scene:read', 'scene:update', 'ui:render'],
 };
 
 import type { JSX } from 'ubichill/jsx-runtime';
 import { CheckIcon, LinkIcon, PauseIcon, PlayIcon, ReplayIcon, VolumeIcon } from './icons';
-import { linkMediaId, linkProblemText, linkToUrl, liveFromInfo, type MediaLink, parseMediaLink } from './lib/link';
+import { CONTROLS_TYPE, controllersOf, withController } from './lib/controllers';
+import { linkMediaId, linkProblemText, linkToUrl, type MediaLink, parseMediaLink, withLiveFromInfo } from './lib/link';
 import { nextOverlay, type OverlayEvent } from './lib/overlay';
 import {
+    autoplaySteps,
     formatTime,
     isMediaPlaying,
     mediaErrorText,
+    mediaIsLive,
     mediaPosition,
     type PlaybackStep,
     togglePlayback,
@@ -45,8 +52,8 @@ const SET = 'set';
 /** リンクから入れた動画を映す <video>。 */
 const LINK = 'link';
 const DEFAULT_API_BASE = 'https://videoplayer.youkan.uk';
-/** 起動してからこの間 controls から何も来なければ、単体のスクリーンとして動く（セットで操作バーが一瞬出ないように）。 */
-const ATTACH_GRACE_MS = 500;
+/** セットの間、controls が消えていないかを読み直す間隔（消えたときの知らせは届かない）。 */
+const SCENE_POLL_MS = 2000;
 const ACCENT = '#007aff';
 
 type ScreenMode = 'pending' | 'standalone' | 'controlled';
@@ -81,8 +88,15 @@ function currentLink(): MediaLink | null {
     return parsed.ok ? parsed.link : null;
 }
 
+/** リンクの <video> の状態のうち、今の URL の動画のもの（前の動画の時間・失敗を出さない）。 */
+function currentMedia(link: MediaLink | null): MediaState | null {
+    const media = state.local.media;
+    return link !== null && media?.source?.id === linkMediaId(link) ? media : null;
+}
+
 function problemText(): string {
-    return state.local.loadError || mediaErrorText(state.local.media?.error);
+    if (state.local.loadError) return state.local.loadError;
+    return state.local.resolving ? '' : mediaErrorText(currentMedia(currentLink())?.error);
 }
 
 /** 操作バーを出したままにするか（リンク欄を開いている・何も読み込んでいない・失敗を見せている）。 */
@@ -111,6 +125,8 @@ function overlay(event: OverlayEvent): void {
 const linkLoads = { revision: 0 };
 /** 自分がリンクから入れた動画の ID。読み込めたら再生を始める（共有タイムラインで部屋の全員が再生する）。 */
 const autoplay = { mediaId: null as string | null };
+/** 読み込みを送った <video>。何も読み込んでいない <video> は外さない。 */
+const loaded = { set: false, link: false };
 
 async function loadLink(): Promise<void> {
     if (state.local.mode !== 'standalone') return;
@@ -118,6 +134,7 @@ async function loadLink(): Promise<void> {
     const revision = linkLoads.revision;
     const parsed = parseMediaLink(state.local.url);
     if (!parsed.ok) {
+        autoplay.mediaId = null;
         state.batch(() => {
             state.local.resolving = false;
             state.local.loadError = parsed.problem === 'empty' ? '' : linkProblemText(parsed.problem);
@@ -127,6 +144,8 @@ async function loadLink(): Promise<void> {
         return;
     }
     const link = parsed.link;
+    const mediaId = linkMediaId(link);
+    if (autoplay.mediaId !== mediaId) autoplay.mediaId = null;
     Ubi.media.setVisible(true, LINK);
     state.batch(() => {
         state.local.resolving = link.kind === 'youtube';
@@ -136,12 +155,20 @@ async function loadLink(): Promise<void> {
         const source =
             link.kind === 'youtube'
                 ? await resolveYouTube(apiBase(), link.videoId, link.live ? 'live' : 'video', 'video')
-                : { url: link.url, type: link.type, id: linkMediaId(link) };
+                : { url: link.url, type: link.type, id: mediaId };
         if (revision !== linkLoads.revision || state.local.mode !== 'standalone') return;
         state.local.resolving = false;
+        loaded.link = true;
         Ubi.media.load({ targetId: LINK, source, presentation: 'video', sync: 'shared' });
     } catch (error) {
-        if (revision !== linkLoads.revision) return;
+        if (revision !== linkLoads.revision || state.local.mode !== 'standalone') return;
+        if (autoplay.mediaId === mediaId) autoplay.mediaId = null;
+        // 前の動画を流したままにしない。自分の画面だけで止める（失敗は人ごとなので、部屋のタイムラインには書かない）
+        const previous = state.local.media?.source?.id;
+        if (loaded.link && previous && previous !== mediaId) {
+            Ubi.media.destroy(LINK);
+            loaded.link = false;
+        }
         state.batch(() => {
             state.local.resolving = false;
             state.local.loadError = errorMessageOf(error, '再生 URL を解決できませんでした');
@@ -149,17 +176,24 @@ async function loadLink(): Promise<void> {
     }
 }
 
-/** YouTube の watch・youtu.be の URL でもライブ配信なら、ライブとして読む（/info の長さで見分ける）。 */
-async function withLiveDetected(link: MediaLink): Promise<MediaLink> {
-    if (link.kind !== 'youtube' || link.live) return link;
+/** YouTube はライブ配信かを /info で確かめる（確定した人だけ。ほかの人は共有された URL の形に従い、同じタイムラインを読む）。 */
+async function withLiveChecked(link: MediaLink): Promise<MediaLink> {
+    if (link.kind !== 'youtube') return link;
     const info = await fetchVideoInfo(apiBase(), link.videoId).catch(() => null);
-    return liveFromInfo(info) === true ? { ...link, live: true } : link;
+    return withLiveFromInfo(link, info);
 }
 
-// ── 単体か、controls に操作されるか ─────────────────
+// ── 単体か、controls に操作されるか（シーンの配線で決める） ─────────
 function enterStandalone(): void {
-    if (state.local.mode !== 'pending') return;
+    if (state.local.mode === 'standalone') return;
+    const wasControlled = state.local.mode === 'controlled';
     state.local.mode = 'standalone';
+    if (wasControlled) {
+        // controls が無くなった。その動画を止めて外す（部屋の共有タイムラインには書かない）
+        Ubi.media.setVisible(false, SET);
+        if (loaded.set) Ubi.media.destroy(SET);
+        loaded.set = false;
+    }
     Ubi.media.setVolume(state.local.myVolume, LINK);
     void loadLink();
 }
@@ -180,8 +214,46 @@ function enterControlled(): void {
     if (wasStandalone) {
         // リンクの <video> は使わなくなる。止めて外す（共有タイムラインには書かない）
         Ubi.media.setVisible(false, LINK);
-        Ubi.media.destroy(LINK);
+        if (loaded.link) Ubi.media.destroy(LINK);
+        loaded.link = false;
     }
+    // 参照している controls が、利用者の音量・畳むかと今のトラックを送り直す（起動の順・参照の付け替えに関係なく）
+    VPEvents.emit('vp:screen:ready', {}, VPRoute.referrers);
+}
+
+/** 自分を指している controls（シーンを読んだ結果と、その後に届いた controls の更新）。 */
+const scene = { controllers: new Set<string>() as ReadonlySet<string>, revision: 0, reading: false };
+
+async function readScene(): Promise<void> {
+    if (scene.reading) return;
+    scene.reading = true;
+    const revision = scene.revision;
+    const found = await Ubi.entity.query(CONTROLS_TYPE).then(
+        (components) => controllersOf(components, Ubi.entityId),
+        (error: unknown) => {
+            Ubi.log(`[screen] シーンを読めませんでした: ${String(error)}`, 'warn');
+            return null;
+        },
+    );
+    scene.reading = false;
+    // 読んでいる間に controls の配線が変わった。古い結果で切り替えない
+    if (revision !== scene.revision) {
+        void readScene();
+        return;
+    }
+    if (found === null) {
+        if (state.local.mode === 'pending') enterStandalone();
+        return;
+    }
+    scene.controllers = found;
+    if (found.size > 0) enterControlled();
+    else enterStandalone();
+}
+
+/** 操作されているときだけ指示に従う。そうでなければシーンを読み直す（つながっていれば vp:screen:ready で送り直される）。 */
+function whenControlled(apply: () => void): void {
+    if (state.local.mode === 'controlled') apply();
+    else void readScene();
 }
 
 // ── UI アクション ──────────────────────────────────
@@ -218,7 +290,7 @@ const onDraft = (value: unknown): void => {
     overlay('interact');
 };
 const onPlayToggle = (): void => {
-    runSteps(togglePlayback(state.local.media));
+    runSteps(togglePlayback(currentMedia(currentLink())));
     overlay('interact');
 };
 const onSeek = (value: unknown): void => {
@@ -243,7 +315,7 @@ const submitLink = async (): Promise<void> => {
         state.local.submitting = true;
         state.local.draftError = '';
     });
-    const link = await withLiveDetected(parsed.link);
+    const link = await withLiveChecked(parsed.link);
     if (state.local.mode !== 'standalone') {
         state.local.submitting = false;
         return;
@@ -258,7 +330,7 @@ const submitLink = async (): Promise<void> => {
         state.local.url = url;
     });
     overlay('interact');
-    // 同じ URL は値が変わらず読み直されないので、ここで読み直す（終わった・失敗した動画をもう一度）
+    // 同じ URL は値が変わらず読み直されないので、ここで読み直す（失敗した動画をもう一度。終わっていれば先頭から）
     if (unchanged) void loadLink();
 };
 
@@ -276,7 +348,7 @@ const FONT = 'system-ui, -apple-system, sans-serif';
 
 export default function ScreenView(): JSX.Element {
     if (state.local.mode !== 'standalone') {
-        // controls の <video> は controls が見せる・畳む。待っている間だけ黒くしておく
+        // controls の <video> は controls が見せる・畳む。シーンを読むまでは黒くしておく
         return (
             <div
                 style={{
@@ -296,7 +368,8 @@ export default function ScreenView(): JSX.Element {
                 position: 'absolute',
                 inset: '0',
                 overflow: 'hidden',
-                background: link ? 'transparent' : '#000',
+                // <video> に何か読み込んでいる間だけ透かす（外した・まだ無いときは黒）
+                background: link && state.local.media?.source ? 'transparent' : '#000',
                 fontFamily: FONT,
                 userSelect: 'none',
                 pointerEvents: 'auto',
@@ -310,11 +383,11 @@ export default function ScreenView(): JSX.Element {
 }
 
 function ControlBar({ link }: { link: MediaLink | null }): JSX.Element {
-    const media = state.local.media;
+    const media = currentMedia(link);
     const loading = state.local.resolving || media?.status === 'loading';
     const ct = mediaPosition(media);
     const duration = media?.duration ?? 0;
-    const isLive = media?.isLive || (link?.kind === 'youtube' && link.live);
+    const isLive = mediaIsLive(media, link?.kind === 'youtube' && link.live);
     const canPlay = link !== null && !!media?.source && !loading;
     const seekDisabled = !canPlay || duration <= 0 || isLive;
     const progress = duration > 0 ? Math.min(100, (ct / duration) * 100) : 0;
@@ -540,42 +613,42 @@ function IconButton({
 }
 
 // ── controls からの指示（controls 用の <video> に流す） ──
-VPEvents.on('vp:screen:attach', () => enterControlled());
 VPEvents.on('vp:screen:load', (data) => {
     const command = parseScreenLoad(data);
     if (!command) {
         Ubi.log('[screen] 読み込みの指示の形が違うので無視しました', 'warn');
         return;
     }
-    enterControlled();
-    Ubi.media.setVisible(command.presentation === 'video', SET);
-    Ubi.media.load({ targetId: SET, source: command.source, presentation: command.presentation, sync: 'shared' });
+    whenControlled(() => {
+        loaded.set = true;
+        Ubi.media.setVisible(command.presentation === 'video', SET);
+        Ubi.media.load({ targetId: SET, source: command.source, presentation: command.presentation, sync: 'shared' });
+    });
 });
-VPEvents.on('vp:screen:play', () => {
-    enterControlled();
-    Ubi.media.play(SET);
-});
-VPEvents.on('vp:screen:pause', () => {
-    enterControlled();
-    Ubi.media.pause(SET);
-});
+VPEvents.on('vp:screen:play', () => whenControlled(() => Ubi.media.play(SET)));
+VPEvents.on('vp:screen:pause', () => whenControlled(() => Ubi.media.pause(SET)));
 VPEvents.on('vp:screen:seek', (data) => {
     const time = parseSeekTime(data);
-    if (time === null) return;
-    enterControlled();
-    Ubi.media.seek(time, SET);
+    if (time !== null) whenControlled(() => Ubi.media.seek(time, SET));
 });
 VPEvents.on('vp:screen:volume', (data) => {
     const volume = parseVolume(data);
-    if (volume === null) return;
-    enterControlled();
-    Ubi.media.setVolume(volume, SET);
+    if (volume !== null) whenControlled(() => Ubi.media.setVolume(volume, SET));
 });
 VPEvents.on('vp:screen:visible', (data) => {
     const visible = parseVisible(data);
-    if (visible === null) return;
-    enterControlled();
-    Ubi.media.setVisible(visible, SET);
+    if (visible !== null) whenControlled(() => Ubi.media.setVisible(visible, SET));
+});
+
+// controls が作られた・`screen` を付け替えた（消えたときは届かないので、セットの間は読み直す）
+VPEvents.on('entity:video-player:controls', (component) => {
+    const before = scene.controllers;
+    const after = withController(before, component, Ubi.entityId);
+    if (after === before) return;
+    scene.controllers = after;
+    scene.revision += 1;
+    if (after.size > 0) enterControlled();
+    else void readScene();
 });
 
 // ── <video> の状態 ───────────────────────────────
@@ -586,12 +659,14 @@ VPEvents.on('media:stateChange', (mediaState) => {
     }
     if (mediaState.targetId !== LINK || state.local.mode !== 'standalone') return;
     state.local.media = mediaState;
-    if (autoplay.mediaId !== null && mediaState.status === 'ready' && mediaState.source?.id === autoplay.mediaId) {
-        autoplay.mediaId = null;
-        Ubi.media.play(LINK);
-    }
+    if (autoplay.mediaId === null || mediaState.source?.id !== autoplay.mediaId) return;
+    const steps = mediaState.status === 'error' ? [] : autoplaySteps(mediaState);
+    if (steps === null) return;
+    autoplay.mediaId = null;
+    runSteps(steps);
 });
 
-// controls より後に起動したときのために、参照している controls に知らせる（attach と今のトラックが届き直す）
-VPEvents.emit('vp:screen:ready', {}, VPRoute.referrers);
-setTimeout(enterStandalone, ATTACH_GRACE_MS);
+void readScene();
+setInterval(() => {
+    if (state.local.mode === 'controlled') void readScene();
+}, SCENE_POLL_MS);

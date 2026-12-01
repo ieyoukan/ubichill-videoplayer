@@ -52,3 +52,29 @@ export function parsePlaybackDescriptor(
     if (origin === null || origin !== httpOrigin(expected.apiBase)) return null;
     return { url, type, id };
 }
+
+/** サービスの HLS のセッションは 5 分使われないと消える（hls_gateway.py の STREAM_TTL_SECONDS）。それより短く見る。 */
+const HLS_REUSE_MS = 4 * 60_000;
+/** 署名付きのファイルの URL は、期限までこれ以上残っていれば使い回す（読み込み・バッファの途中で切れないように）。 */
+const FILE_EXPIRY_MARGIN_MS = 10 * 60_000;
+
+/** 署名付き URL の期限（ミリ秒）。`exp`（秒）が無い・読めなければ null。 */
+function signedExpiry(url: string): number | null {
+    try {
+        const exp = new URL(url).searchParams.get('exp');
+        return exp !== null && /^\d{1,12}$/.test(exp) ? Number(exp) * 1000 : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * /resolve で受け取った再生元を、resolvedAt から now の時点でもう一度送ってよいか（/resolve の回数を節約する）。
+ * ファイルは URL の期限（exp）で、HLS・期限の無い URL は受け取ってからの時間で決める。時計が戻ったら使い回さない。
+ */
+export function canReuseSource(source: MediaSource, resolvedAt: number, now: number): boolean {
+    if (!Number.isFinite(resolvedAt) || !Number.isFinite(now) || now < resolvedAt) return false;
+    const expiry = source.type === 'file' ? signedExpiry(source.url) : null;
+    if (expiry !== null) return expiry - now > FILE_EXPIRY_MARGIN_MS;
+    return now - resolvedAt < HLS_REUSE_MS;
+}

@@ -57,16 +57,40 @@ export function mediaPosition(media: MediaState | null): number {
 export type PlaybackStep = { kind: 'play' } | { kind: 'pause' } | { kind: 'seek'; time: number };
 
 /**
- * 再生ボタンを押したときの手順。終わった動画はそのまま再生しても終わりの位置から動かないので、先頭へ戻してから再生する。
- * 何も読み込んでいなければ何もしない。
+ * 再生を始める手順。終わった動画はそのまま再生しても終わりの位置から動かないので、先頭へ戻してから再生する。
+ * 何も読み込んでいない・もう再生中なら何もしない（部屋のタイムラインに要らない書き込みをしない）。
  */
-export function togglePlayback(media: MediaState | null): PlaybackStep[] {
-    if (!media?.source) return [];
-    if (isMediaPlaying(media)) return [{ kind: 'pause' }];
+export function startPlayback(media: MediaState | null): PlaybackStep[] {
+    if (!media?.source || isMediaPlaying(media)) return [];
     if (media.status === 'ended' || media.timeline?.phase === 'ended') {
         return [{ kind: 'seek', time: 0 }, { kind: 'play' }];
     }
     return [{ kind: 'play' }];
+}
+
+/**
+ * 読み込んだ動画を自動で再生し始める手順（startPlayback）。読み込み中・失敗と、共有のタイムラインがまだ届いていない間は
+ * 決めない（null）。タイムラインより先に読めたときに、部屋が終わりの位置にいるのを知らずに再生しないため。
+ */
+export function autoplaySteps(media: MediaState): PlaybackStep[] | null {
+    if (media.status === 'idle' || media.status === 'loading' || media.status === 'error') return null;
+    if (media.sync === 'shared' && !media.timeline) return null;
+    return startPlayback(media);
+}
+
+/** 再生ボタンを押したときの手順。再生中なら止め、そうでなければ startPlayback。 */
+export function togglePlayback(media: MediaState | null): PlaybackStep[] {
+    if (media?.source && isMediaPlaying(media)) return [{ kind: 'pause' }];
+    return startPlayback(media);
+}
+
+/**
+ * ライブか。<video> が長さを読めたら（Host の isLive・duration）それに従い、読めるまでは見込み（URL の形・トラックの種類）を使う。
+ */
+export function mediaIsLive(media: MediaState | null, expected: boolean): boolean {
+    if (media?.isLive) return true;
+    const duration = media?.duration;
+    return typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? false : expected;
 }
 
 const MEDIA_ERROR_TEXT: ReadonlyMap<string, string> = new Map([

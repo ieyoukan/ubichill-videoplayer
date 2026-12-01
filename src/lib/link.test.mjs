@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadTs } from './loadTs.mjs';
 
-const { parseMediaLink, linkToUrl, linkMediaId, liveFromInfo, linkProblemText, MAX_LINK_LENGTH } =
+const { parseMediaLink, linkToUrl, linkMediaId, liveFromInfo, withLiveFromInfo, linkProblemText, MAX_LINK_LENGTH } =
     await loadTs('./link.ts');
 
 const ID = 'dQw4w9WgXcQ';
@@ -45,6 +45,30 @@ test('YouTube でないホストは、?v= や youtu.be を含んでいても動�
     assert.deepEqual(parseMediaLink('cdn.example.com/a.mp4'), direct('https://cdn.example.com/a.mp4', 'file'));
 });
 
+test('スキームを省いた「ホスト:ポート」はスキームと取り違えず https で読む', () => {
+    assert.deepEqual(parseMediaLink('example.com:8443/a.mp4'), direct('https://example.com:8443/a.mp4', 'file'));
+    assert.deepEqual(
+        parseMediaLink('cdn.example.com:443/live/index.m3u8'),
+        direct('https://cdn.example.com/live/index.m3u8', 'hls'),
+    );
+    assert.deepEqual(parseMediaLink('example.com:8443'), direct('https://example.com:8443/', 'auto'));
+    assert.deepEqual(parseMediaLink(`youtube.com:443/watch?v=${ID}`), youtube(ID));
+    // https を書けば今までどおり
+    assert.deepEqual(
+        parseMediaLink('https://example.com:8443/a.mp4'),
+        direct('https://example.com:8443/a.mp4', 'file'),
+    );
+    // ポートでないものは URL にならない
+    assert.equal(parseMediaLink('example.com:abc/a.mp4').ok, false);
+});
+
+test('動画 ID だけの入力は 11 文字のときだけ YouTube にする', () => {
+    assert.deepEqual(parseMediaLink(ID), youtube(ID));
+    assert.deepEqual(parseMediaLink('a-b_c-d_e-f'), youtube('a-b_c-d_e-f'));
+    // URL の中の ID はサービスの検証（6〜20 文字）に任せる
+    assert.deepEqual(parseMediaLink('https://youtu.be/abcdef'), youtube('abcdef'));
+});
+
 test('空・https でない・読めない・長すぎる入力は理由を付けて断る', () => {
     const cases = [
         ['', 'empty'],
@@ -64,6 +88,16 @@ test('空・https でない・読めない・長すぎる入力は理由を付�
         ['https://www.youtube.com/channel/UCabcdefghij', 'invalid'],
         ['https://www.youtube.com/@someone/live', 'invalid'],
         ['https://youtu.be/', 'invalid'],
+        // プレイリストの埋め込み（videoseries は動画 ID ではない）
+        ['https://www.youtube.com/embed/videoseries?list=PLabcdefghijk', 'invalid'],
+        ['youtube.com/embed/videoseries?list=PLabcdefghijk', 'invalid'],
+        // URL でない短い語を動画 ID にしない（YouTube の ID は 11 文字）
+        ['localhost', 'invalid'],
+        ['example', 'invalid'],
+        ['abcdef', 'invalid'],
+        [`${ID}x`, 'invalid'],
+        // ポートだけの（ホストに . の無い）ものはスキームとして読む
+        ['localhost:8443/a.mp4', 'not_https'],
         [`ftp://youtube.com/watch?v=${ID}`, 'invalid'],
         ['not a url', 'invalid'],
         ['//cdn.example.com/a.mp4', 'invalid'],
@@ -115,16 +149,37 @@ test('動画ファイルの ID は長い URL でも Host の上限（512 文字�
     const longId = linkMediaId(long.link);
     assert.ok(longId.startsWith('direct:'));
     assert.ok(longId.length <= 512);
-    const ids = new Set();
-    for (let i = 0; i < 2000; i++) {
-        ids.add(linkMediaId({ kind: 'direct', url: `https://cdn.example.com/v${i}.mp4`, type: 'file' }));
-    }
-    // 1 文字違い・並べ替えでも別の ID
-    ids.add(linkMediaId({ kind: 'direct', url: 'https://cdn.example.com/ab.mp4', type: 'file' }));
-    ids.add(linkMediaId({ kind: 'direct', url: 'https://cdn.example.com/ba.mp4', type: 'file' }));
+    const urls = [
+        ...Array.from({ length: 2000 }, (_, i) => `https://cdn.example.com/v${i}.mp4`),
+        // 1 文字違い・並べ替えでも別の ID
+        'https://cdn.example.com/ab.mp4',
+        'https://cdn.example.com/ba.mp4',
+    ];
+    const ids = new Set(urls.map((url) => linkMediaId({ kind: 'direct', url, type: 'file' })));
     assert.equal(ids.size, 2002);
     const same = { kind: 'direct', url: 'https://cdn.example.com/a.mp4', type: 'file' };
     assert.equal(linkMediaId(same), linkMediaId({ ...same }));
+});
+
+test('/live/ の URL でも /info がライブでないと言えば動画として読み、分からなければ URL の形のまま', () => {
+    const live = { kind: 'youtube', videoId: ID, live: true };
+    const video = { kind: 'youtube', videoId: ID, live: false };
+    // 終わった配信のアーカイブは youtube.com/live/<ID>?si=… で共有される
+    const archive = parseMediaLink(`https://www.youtube.com/live/${ID}?si=abc`).link;
+    assert.deepEqual(withLiveFromInfo(archive, { id: ID, duration: 5400 }), video);
+    assert.deepEqual(withLiveFromInfo(live, { duration: null }), live);
+    assert.deepEqual(withLiveFromInfo(video, { duration: 0 }), live);
+    assert.deepEqual(withLiveFromInfo(video, { duration: 212 }), video);
+    for (const info of [null, {}, { duration: '0' }, 'live']) {
+        assert.deepEqual(withLiveFromInfo(live, info), live, JSON.stringify(info));
+        assert.deepEqual(withLiveFromInfo(video, info), video, JSON.stringify(info));
+    }
+    // 変わらないときは同じ値（無駄に作り直さない）
+    assert.equal(withLiveFromInfo(live, { duration: null }), live);
+    const file = { kind: 'direct', url: 'https://cdn.example.com/a.mp4', type: 'file' };
+    assert.equal(withLiveFromInfo(file, { duration: null }), file);
+    // 共有する URL も動画の形になる
+    assert.equal(linkToUrl(withLiveFromInfo(archive, { duration: 5400 })), `https://youtu.be/${ID}`);
 });
 
 test('/info の長さでライブかを決め、形の違う応答は分からないとする', () => {

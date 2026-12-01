@@ -39,7 +39,7 @@
         "scene:update",
         "ui:render"
       ],
-      "workerUrl": "./controls/index.7fab1d95.js"
+      "workerUrl": "./controls/index.e1ff8eae.js"
     },
     "video-player:playlist": {
       "thumbnail": "previews/playlist.svg",
@@ -60,7 +60,7 @@
         "scene:update",
         "ui:render"
       ],
-      "workerUrl": "./playlist/index.f8e15cba.js"
+      "workerUrl": "./playlist/index.79abde22.js"
     },
     "video-player:screen": {
       "thumbnail": "previews/screen.svg",
@@ -69,9 +69,10 @@
         "link"
       ],
       "watchEntityTypes": [
-        "video-player:screen"
+        "video-player:screen",
+        "video-player:controls"
       ],
-      "watchScope": "entity",
+      "watchScope": "world",
       "defaultTransform": {
         "x": 0,
         "y": 0,
@@ -87,7 +88,7 @@
         "scene:update",
         "ui:render"
       ],
-      "workerUrl": "./screen/index.fae974c5.js"
+      "workerUrl": "./screen/index.d0e7aab4.js"
     },
     "video-player:search": {
       "thumbnail": "previews/search.svg",
@@ -115,7 +116,7 @@
         "scene:read",
         "ui:render"
       ],
-      "workerUrl": "./search/index.4c83dadc.js"
+      "workerUrl": "./search/index.3e8f5a4b.js"
     }
   },
   "prefabs": {

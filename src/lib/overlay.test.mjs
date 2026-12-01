@@ -4,13 +4,16 @@ import { loadTs } from './loadTs.mjs';
 
 const { nextOverlay, OVERLAY_HIDE_MS } = await loadTs('./overlay.ts');
 const HIDE = OVERLAY_HIDE_MS;
+const STEP = 50;
+/** from から to まで（to を含む）STEP ごとの時刻。 */
+const times = (from, to) => Array.from({ length: Math.floor((to - from) / STEP) + 1 }, (_, i) => from + i * STEP);
 
 /** worker と同じように、checkIn ごとに tick を送る偽の時計。 */
 function simulate({ events, until, pinnedAt = () => false }) {
     const state = { shownAt: null, nextTick: null };
     const visibleAt = new Map();
     const queue = [...events].sort((a, b) => a.at - b.at);
-    for (let now = 0; now <= until; now += 50) {
+    for (const now of times(0, until)) {
         const fire = (event) => {
             const step = nextOverlay(state.shownAt, event, now, pinnedAt(now));
             state.shownAt = step.shownAt;
@@ -45,7 +48,7 @@ test('操作しないと数秒で隠れ、操作するたびに延びる', () =>
 test('pinned の間は隠さず、外れたあと隠れる', () => {
     const pinnedAt = (now) => now >= 1000 && now < 7000;
     const visible = simulate({ events: [{ at: 0, event: 'tap' }], until: 12000, pinnedAt });
-    for (let now = 0; now < 7000; now += 50) assert.equal(visible.get(now), true, `${now}`);
+    for (const now of times(0, 7000 - STEP)) assert.equal(visible.get(now), true, `${now}`);
     assert.equal(visible.get(7000 + HIDE), false);
     assert.equal(visible.get(12000), false);
 });

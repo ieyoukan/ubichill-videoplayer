@@ -17,6 +17,10 @@ export const MAX_LINK_LENGTH = 2048;
 
 /** バックエンドの動画 ID の検証（security.py の _VIDEO_ID_PATTERN）と同じ。 */
 const VIDEO_ID = /^[\w-]{6,20}$/;
+/** URL でなく ID だけを入れたとき。YouTube の ID は 11 文字（`localhost` のような語を ID にしない）。 */
+const BARE_VIDEO_ID = /^[\w-]{11}$/;
+/** /embed/videoseries?list=… はプレイリストの埋め込みで、動画 ID ではない。 */
+const NOT_VIDEO_IDS: ReadonlySet<string> = new Set(['videoseries']);
 const YOUTUBE_HOSTS: ReadonlySet<string> = new Set([
     'youtube.com',
     'www.youtube.com',
@@ -31,16 +35,18 @@ const ID_PATH_PREFIXES: ReadonlySet<string> = new Set(['live', 'embed', 'shorts'
 const HLS_PATH = /\.m3u8$/i;
 const FILE_PATH = /\.(mp4|m4v|webm|mov|ogv|ogg|mp3|m4a|aac|wav|flac|opus)$/i;
 const HAS_SCHEME = /^[a-z][a-z\d+.-]*:/i;
-/** スキームを省いた「ホスト.tld/…」。 */
-const BARE_HOST = /^[^/\s:@]+\.[^/\s:@]+(?:[/?#]|$)/;
+/** スキームを省いた「ホスト.tld/…」「ホスト.tld:ポート/…」。スキームより先に見る（`example.com:8443` をスキームにしない）。 */
+const BARE_HOST = /^[^/\s:@]+\.[^/\s:@]+(?::\d+)?(?:[/?#]|$)/;
 
 const problem = (reason: LinkProblem): LinkParse => ({ ok: false, problem: reason });
 const youtube = (videoId: string, live: boolean): LinkParse =>
-    VIDEO_ID.test(videoId) ? { ok: true, link: { kind: 'youtube', videoId, live } } : problem('invalid');
+    VIDEO_ID.test(videoId) && !NOT_VIDEO_IDS.has(videoId)
+        ? { ok: true, link: { kind: 'youtube', videoId, live } }
+        : problem('invalid');
 
 function toUrl(text: string): URL | null {
     if (/\s/.test(text)) return null;
-    const candidate = HAS_SCHEME.test(text) ? text : BARE_HOST.test(text) ? `https://${text}` : null;
+    const candidate = BARE_HOST.test(text) ? `https://${text}` : HAS_SCHEME.test(text) ? text : null;
     if (candidate === null) return null;
     try {
         return new URL(candidate);
@@ -71,9 +77,8 @@ export function parseMediaLink(input: unknown): LinkParse {
     const text = typeof input === 'string' ? input.trim() : '';
     if (!text) return problem('empty');
     if (text.length > MAX_LINK_LENGTH) return problem('too_long');
-    if (VIDEO_ID.test(text)) return youtube(text, false);
     const url = toUrl(text);
-    if (!url) return problem('invalid');
+    if (!url) return BARE_VIDEO_ID.test(text) ? youtube(text, false) : problem('invalid');
     const host = url.hostname.toLowerCase();
     if (YOUTUBE_HOSTS.has(host) || SHORT_HOSTS.has(host)) return youtubeFromUrl(url, host);
     if (url.protocol !== 'https:') return problem('not_https');
@@ -122,6 +127,17 @@ export function liveFromInfo(info: unknown): boolean | null {
     if (duration === null) return true;
     if (typeof duration !== 'number' || !Number.isFinite(duration)) return null;
     return duration <= 0;
+}
+
+/**
+ * YouTube の URL の形（/live/ か）より /info を優先してライブかを決める。終わった配信のアーカイブは
+ * `youtube.com/live/<ID>` の形で共有されるが、ライブとして読むと失敗し、読めてもシークできない。
+ * /info が分からなければ URL の形のまま。
+ */
+export function withLiveFromInfo(link: MediaLink, info: unknown): MediaLink {
+    if (link.kind !== 'youtube') return link;
+    const live = liveFromInfo(info);
+    return live === null || live === link.live ? link : { ...link, live };
 }
 
 const PROBLEM_TEXT: Record<LinkProblem, string> = {
