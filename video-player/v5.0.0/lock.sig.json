@@ -1,0 +1,12 @@
+{
+  "format": "ubichill-signature",
+  "version": 2,
+  "kind": "mod",
+  "alg": "ed25519",
+  "publicKey": "RV6x-UsjPIm4bS9tsJm7Hmsmbk4dCJeQRVjql7903Gs",
+  "author": "youkan@ubichill.com",
+  "subject": "video-player",
+  "subjectVersion": "5.0.0",
+  "contentHash": "sha256-ArDQdHwcj6gfRuw9q7sE44wlJJe0+dMdDBUYROjp6Hg=",
+  "signature": "6A_StiS5nICXTaL43WSImf36AZN6Obt83GoZtDeVXRXbpELnFMElPxv9eqfXQtqezlvwI3t6sR3z_KRof4DRBA"
+}
