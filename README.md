@@ -10,7 +10,8 @@ Ubichill へのログインや、Ubichill サーバーの発行元登録は不�
 - **URL 非公開**: Google Video の署名 URL を短寿命の opaque token に置換
 - **Server timeline**: 再生・停止・シークを revision 付き Server 時刻で同期
 - **単一 MediaState**: duration、buffering、ended、構造化 error を一つの状態通知で扱う
-- **動画面はワールドの `core:media`**: 動画は Host 組み込みの `core:media`（動画を描く場所）に描く。動画を出すだけの Worker は持たない
+- **スクリーンが自分の枠に描く**: 動画は `video-player:screen` が自分の Entity の枠に描く（`mediaTargets`）。Host の `core:media` は使わない
+- **スクリーンだけでも動く**: タップで操作バーが出て、左端のリンクから URL を入れると部屋のみんなで同じ動画を見る
 - **利用開始トークン必須**: API はサービス自身が発行した短命の JWT を確かめ、接続元 IP ごとに回数を制限する。再生 URL は `/resolve` が発行する短命の署名付き URL のみ
 
 ## 📦 構成
@@ -18,21 +19,28 @@ Ubichill へのログインや、Ubichill サーバーの発行元登録は不�
 ```text
 controls ── /session → トークン付き Ubi.fetch(/resolve) ──> FastAPI + yt-dlp
    │  │                                     │
-   │  └── Ubi.media.load({ targetId: "screen", sync: "shared" })
-   │             │                           └── opaque media gateway ──> YouTube
-   │      参照 screen が指す core:media に <video> を描く
-   │             │
-   │      Host MediaState machine ── Server canonical timeline
+   │  └── 参照 screen ──vp:screen:load/play/pause/seek/volume/visible──> screen
+   │                                     │       │
+   │      <──vp:screen:state（referrers）──┘       └── Ubi.media.load({ targetId: "set", sync: "shared" })
+   │                                                      自分の枠の <video> に描く
+   │                                             │
+   │                                      Host MediaState machine ── Server canonical timeline
    │
    └── 参照 playlist ──vp:track:next/prev──> playlist <──vp:track:add── search（参照 playlist）
                                               │
                          vp:track:current など（参照している側へ返す: referrers）
+
+screen だけ: リンクの URL を Ubi.state.sync（url）で共有 → 各自が /resolve（YouTube）か直接（動画ファイル）
+             → Ubi.media.load({ targetId: "link", sync: "shared" })
 ```
+
+スクリーンは controls 用（`set`）とリンク用（`link`）の 2 つの `<video>` を持つ。共有タイムラインは `<video>` ごとなので、
+リンクで入れた URL と controls のトラックがタイムラインを取り合わない。
 
 ### ワールドへの置き方
 
 いちばん簡単なのは、プレハブ「動画プレイヤー」（`prefabs/player-set.json`）を置くこと。World Editor のアセット欄から置くと、
-スクリーン（`core:media`）・操作バー・プレイリスト・検索が、参照をつないだ状態で入る。CLI なら次のとおり。
+スクリーン（`video-player:screen`）・操作バー・プレイリスト・検索が、参照をつないだ状態で入る。CLI なら次のとおり。
 
 ```sh
 ubichill install @youkan@ubichill.com/video-player --world=world.yaml
@@ -44,9 +52,10 @@ Unity のように 1 つの Entity に controls・playlist・search を並べて
 
 | Component | 参照フィールド | 指すもの |
 |---|---|---|
-| `video-player:controls` | `screen`（必須） | `core:media` を持つ Entity（動画を映す場所） |
+| `video-player:controls` | `screen`（必須） | `video-player:screen` を持つ Entity（動画を映すスクリーン） |
 | | `playlist`（必須） | `video-player:playlist` を持つ Entity |
 | `video-player:search` | `playlist`（必須） | `video-player:playlist` を持つ Entity |
+| `video-player:screen` | なし | |
 | `video-player:playlist` | なし | |
 
 ```yaml
@@ -54,7 +63,7 @@ initialEntities:
   - id: tv
     transform: { x: 40, y: 40, w: 640, h: 360 }
     components:
-      - type: core:media
+      - type: video-player:screen
   - id: player
     transform: { x: 40, y: 420, w: 640, h: 360 }
     components:
@@ -70,8 +79,49 @@ initialEntities:
 
 未設定の参照・型の違う参照は、World Editor（Hierarchy の印・Inspector）と `ubichill dev`（ターミナル）が知らせる。
 
-v3 からの移行: `video-player:screen` は無くなった。その Entity を `core:media` に替え、controls の `screen` でそれを指す。
-空の親 Entity の下に兄弟で並べる決まりも無くなった（参照を設定すれば形はそのままでも動く）。
+### スクリーンだけで使う
+
+`video-player:screen` を 1 つ置くだけで動く（プレイリストは無い。入れた動画を 1 本読むだけ）。
+
+- 画面をタップすると操作バー（再生・停止、シーク、時間、音量）が出る。数秒操作しないと隠れ、もう一度タップしても隠れる。
+- 操作バーの左端のリンクから URL を入れると、その動画を部屋のみんなで同じ位置で見る。再生・停止・シークも全員にそろう。
+- 読める URL: YouTube（`watch?v=`・`youtu.be`・`/live/`・`/shorts/`・`/embed/`・動画 ID）と、https の動画ファイル・HLS（`.mp4`・`.webm`・`.m3u8` など）。
+  YouTube は controls と同じく動画サービス（API ベース URL）を通す。ライブ配信かは、入れたときにサービスの `/info` で確かめる
+  （`watch?v=` のライブ配信はライブとして、`/live/` の URL でも終わった配信のアーカイブは動画として読む）。
+- 動画ファイルはサービスを通さず、ブラウザが直接読む。初めてのドメインは、利用者それぞれが Host の確認で通信を許可する。
+- 入れた URL は data の `url` に `https://youtu.be/<ID>`・`https://www.youtube.com/live/<ID>`・動画ファイルの URL の形で残り、
+  あとから入った人も同じ動画を同じ位置で見る。World Editor の Inspector でも書ける（ライブ配信は `/live/` の形で書く）。
+- 音量は利用者ごと。
+- controls から参照されると、スクリーンは controls の指示で映すだけになり、自分の操作バーとリンクは出さない（`url` は使わない）。
+  どちらで動くかはワールドの配線で決める（自分を `screen` で指す `video-player:controls` がシーンにあるか）。
+  controls を消す・別のスクリーンへ付け替えると、映していた動画を止めて単体に戻る（部屋の再生位置は書き換えない）。
+  そのためスクリーンは `watchScope: 'world'` で `video-player:controls` を見る。
+
+### 4.x からの移行（5.0.0）
+
+Host の組み込みの `core:media` が無くなるので、5.0.0 からは動画をスクリーン（`video-player:screen`）が自分の枠に描く。
+4.x のワールドは次のように直す（直さないと controls の `screen` が型の違う参照になり、動画が映らない）。
+
+1. スクリーンにしていた Entity の `core:media` を `video-player:screen` に替える。transform はそのまま使える。
+   `core:media` の `fit` は引き継がない（スクリーンは枠に収めて映す）。
+2. `video-player:controls` の `screen` がその Entity を指していることを確かめる（同じ Entity なら値はそのままでよい）。
+
+```yaml
+# 4.x
+- id: tv
+  components:
+    - type: core:media
+      data: { fit: contain }
+# 5.0.0
+- id: tv
+  components:
+    - type: video-player:screen
+```
+
+controls の権限から `media:control` が無くなり、スクリーンが持つ（mod 全体の権限は 4.x と同じ）。
+
+v3 以前のワールド: `video-player:screen` の Entity はそのまま使える。controls の `screen` でその Entity を指す。
+空の親 Entity の下に兄弟で並べる決まりは無い（参照を設定すれば形はそのままでも動く）。
 
 ## 🚀 クイックスタート
 

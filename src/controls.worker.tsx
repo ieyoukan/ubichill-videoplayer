@@ -2,14 +2,14 @@
  * video-player:controls Worker — 再生制御の中枢。
  *
  * 再生位置と再生状態は Host の MediaState / Server timeline を正本とする。
- * controls 自身は時計を進めず、UI intent を Ubi.media に渡すだけ。
+ * controls 自身は時計を進めず、UI intent をスクリーンへ送るだけ。
  *
- * 動画は参照フィールド `screen` が指す core:media（ワールドに置いた動画面）に描く。
- * フィールド名 `screen` をそのまま Ubi.media の targetId に使う。
+ * 動画は参照フィールド `screen` が指すスクリーン（video-player:screen）が自分の枠に描く。
+ * controls は再生の指示（vp:screen:*）を送り、スクリーンが返す状態（vp:screen:state）で UI を描く。
  * トラックは参照フィールド `playlist` が指すプレイリストに問い合わせる。
  */
 
-import type { ComponentConfig, MediaSource, MediaState } from 'ubichill';
+import type { ComponentConfig, MediaPresentation, MediaSource, MediaState } from 'ubichill';
 import { VPEvents, VPRoute } from './events';
 
 export const config: ComponentConfig = {
@@ -17,14 +17,14 @@ export const config: ComponentConfig = {
     watchEntityTypes: ['video-player:controls'],
     watchScope: 'entity',
     defaultTransform: { x: 0, y: 370, z: 198, w: 640, h: 60 },
-    capabilities: ['event:emit', 'media:control', 'net:fetch', 'scene:read', 'scene:update', 'ui:render'],
+    capabilities: ['event:emit', 'net:fetch', 'scene:read', 'scene:update', 'ui:render'],
     dataFields: {
         screen: {
             type: 'entityRef',
-            component: 'core:media',
+            component: 'video-player:screen',
             required: true,
             label: 'スクリーン',
-            help: '動画を映す場所（core:media を持つ Entity）',
+            help: '動画を映すスクリーン（video-player:screen を持つ Entity）',
         },
         playlist: {
             type: 'entityRef',
@@ -36,9 +36,6 @@ export const config: ComponentConfig = {
     },
 };
 
-/** 参照フィールド `screen`（core:media）。Ubi.media の targetId。 */
-const SCREEN = 'screen';
-
 import {
     AudioOnlyIcon,
     PauseIcon,
@@ -49,17 +46,19 @@ import {
     SkipNextIcon,
     SkipPrevIcon,
     VideoIcon,
-    VolumeHighIcon,
-    VolumeLowIcon,
-    VolumeMediumIcon,
-    VolumeMuteIcon,
+    VolumeIcon,
 } from './icons';
-import { formatTime } from './lib/playback';
-import { errorMessageOf, serviceFetch } from './lib/serviceApi';
+import { canReuseSource, youtubeMediaId } from './lib/descriptor';
+import { formatTime, isMediaPlaying, mediaErrorText, mediaIsLive, mediaPosition, togglePlayback } from './lib/playback';
+import { resolveYouTube } from './lib/resolve';
+import { errorMessageOf } from './lib/serviceApi';
 import { extractVideoId, thumbnailUrl } from './lib/youtube';
 import type { LoopMode, Track } from './types';
 
 const DEFAULT_API_BASE = 'https://videoplayer.youkan.uk';
+/** 読み込みを送ってからこの間スクリーンから何も返らなければ、つながっていないと知らせる。 */
+const SCREEN_REPLY_MS = 10_000;
+const NOT_CONNECTED_TEXT = 'スクリーンにつながっていません';
 
 const state = Ubi.state.define({
     // ── 共有 + 永続。runtime 専用は editable:false で Inspector から除外 ──
@@ -82,69 +81,79 @@ const state = Ubi.state.define({
     totalTracks: 0,
     isLoading: false,
     errorMessage: '',
+    /** 読み込みを送ったのにスクリーンが返事をしない（参照 `screen` が未設定・違う相手を指している）。 */
+    screenMissing: false,
     mediaState: null as MediaState | null,
 });
 
 // ── ヘルパー ────────────────────────────────────────
-function currentTime(): number {
-    const media = state.local.mediaState;
-    return media?.timelineTime ?? media?.currentTime ?? 0;
-}
-
-function isMediaPlaying(media: MediaState | null): boolean {
-    if (!media) return false;
-    if (media.status === 'playing' || media.status === 'buffering') return true;
-    return media.status === 'seeking' && media.timeline?.phase === 'playing';
-}
-
-interface PlaybackDescriptor {
-    source: MediaSource;
-}
-
 function apiBase(): string {
     return state.local.apiBase.trim().replace(/\/$/, '') || DEFAULT_API_BASE;
 }
 
-function resolvePath(track: Track): string {
-    const presentation = state.local.audioOnly ? 'audio' : 'video';
-    return `/resolve/${extractVideoId(track.id)}?mode=${track.mode}&presentation=${presentation}`;
+function presentation(): MediaPresentation {
+    return state.local.audioOnly ? 'audio' : 'video';
 }
 
 function mediaIdFor(track: Track): string {
-    const presentation = state.local.audioOnly ? 'audio' : 'video';
-    return `youtube:${track.mode}:${presentation}:${extractVideoId(track.id)}`;
+    return youtubeMediaId(track.mode, presentation(), extractVideoId(track.id));
 }
 
-let loadRequestRevision = 0;
+// ── スクリーンの返事 ────────────────────────────────
+const screenReply = { timer: null as ReturnType<typeof setTimeout> | null };
+
+function expectScreenReply(): void {
+    if (screenReply.timer !== null) clearTimeout(screenReply.timer);
+    screenReply.timer = setTimeout(() => {
+        screenReply.timer = null;
+        state.local.screenMissing = true;
+    }, SCREEN_REPLY_MS);
+}
+
+function heardFromScreen(): void {
+    if (screenReply.timer !== null) clearTimeout(screenReply.timer);
+    screenReply.timer = null;
+    if (state.local.screenMissing) state.local.screenMissing = false;
+}
+
+// ── トラックの読み込み ──────────────────────────────
+type ScreenLoad = { source: MediaSource; presentation: MediaPresentation };
+/**
+ * inFlight は解決中のトラックの ID。sent は最後にスクリーンへ送った読み込み（スクリーンが後から操作を受け付けたとき、
+ * /resolve をやり直さずに送り直す。/resolve は接続元 IP ごとに回数の制限がある）。
+ */
+const loads = {
+    revision: 0,
+    inFlight: null as string | null,
+    sent: null as { mediaId: string; command: ScreenLoad; resolvedAt: number } | null,
+};
+
+function sendLoad(command: ScreenLoad): void {
+    VPEvents.emit('vp:screen:load', command, VPRoute.screen);
+    expectScreenReply();
+}
+
 async function loadCurrentTrack(): Promise<void> {
     const track = state.local.currentTrack;
     if (!track) return;
-    const revision = ++loadRequestRevision;
+    loads.revision += 1;
+    const revision = loads.revision;
+    const mediaId = mediaIdFor(track);
+    loads.inFlight = mediaId;
     state.batch(() => {
         state.local.isLoading = true;
         state.local.errorMessage = '';
     });
     try {
-        const base = apiBase();
-        const response = await serviceFetch(base, resolvePath(track));
-        if (revision !== loadRequestRevision || state.local.currentTrack?.id !== track.id) return;
-        if (!response.ok) throw new Error('resolve request failed');
-        const descriptor = JSON.parse(response.body) as PlaybackDescriptor;
-        const expectedOrigin = new URL(base).origin;
-        const sourceOrigin = new URL(descriptor.source.url).origin;
-        const sourceType = descriptor.source.type;
-        if (
-            (sourceType !== 'hls' && sourceType !== 'file') ||
-            descriptor.source.id !== mediaIdFor(track) ||
-            sourceOrigin !== expectedOrigin
-        ) {
-            throw new Error('invalid playback descriptor');
-        }
-        const presentation = state.local.audioOnly ? 'audio' : 'video';
-        Ubi.media.setVisible(presentation === 'video', SCREEN);
-        Ubi.media.load({ targetId: SCREEN, source: descriptor.source, presentation, sync: 'shared' });
+        const kind = presentation();
+        const source = await resolveYouTube(apiBase(), extractVideoId(track.id), track.mode, kind);
+        if (revision !== loads.revision || state.local.currentTrack?.id !== track.id) return;
+        loads.inFlight = null;
+        loads.sent = { mediaId, command: { source, presentation: kind }, resolvedAt: Date.now() };
+        sendLoad(loads.sent.command);
     } catch (error) {
-        if (revision !== loadRequestRevision || state.local.currentTrack?.id !== track.id) return;
+        if (revision !== loads.revision || state.local.currentTrack?.id !== track.id) return;
+        loads.inFlight = null;
         state.batch(() => {
             state.local.isLoading = false;
             state.local.errorMessage = errorMessageOf(error, '再生URLを解決できませんでした');
@@ -152,15 +161,45 @@ async function loadCurrentTrack(): Promise<void> {
     }
 }
 
+/** 今のトラックをスクリーンへ送り直す。解決中なら終わったときに送られる。受け取ってすぐの再生元は使い回す。 */
+function resendCurrentTrack(): void {
+    const track = state.local.currentTrack;
+    if (!track) return;
+    const mediaId = mediaIdFor(track);
+    if (loads.inFlight === mediaId) return;
+    const sent = loads.sent;
+    if (sent?.mediaId === mediaId && canReuseSource(sent.command.source, sent.resolvedAt, Date.now())) {
+        sendLoad(sent.command);
+        return;
+    }
+    void loadCurrentTrack();
+}
+
+// ── スクリーンへの指示 ───────────────────────────────
+const screen = {
+    play: (): void => VPEvents.emit('vp:screen:play', {}, VPRoute.screen),
+    pause: (): void => VPEvents.emit('vp:screen:pause', {}, VPRoute.screen),
+    seek: (time: number): void => VPEvents.emit('vp:screen:seek', { time }, VPRoute.screen),
+    volume: (volume: number): void => VPEvents.emit('vp:screen:volume', { volume }, VPRoute.screen),
+    visible: (visible: boolean): void => VPEvents.emit('vp:screen:visible', { visible }, VPRoute.screen),
+};
+
+/** 利用者の音量と畳むかを渡す（起動時と、スクリーンが後から操作を受け付けたとき）。 */
+function sendPreferences(): void {
+    screen.volume(state.local.myVolume);
+    screen.visible(!state.local.audioOnly);
+}
+
 // ── UI アクション ──────────────────────────────────
 const onSeek = (time: number): void => {
-    Ubi.media.seek(time, SCREEN);
+    if (Number.isFinite(time)) screen.seek(time);
 };
 const onPlayToggle = (): void => {
-    const media = state.local.mediaState;
-    const playing = isMediaPlaying(media);
-    if (playing) Ubi.media.pause(SCREEN);
-    else Ubi.media.play(SCREEN);
+    for (const step of togglePlayback(state.local.mediaState)) {
+        if (step.kind === 'play') screen.play();
+        else if (step.kind === 'pause') screen.pause();
+        else screen.seek(step.time);
+    }
 };
 const onPrev = (): void => {
     VPEvents.emit('vp:track:prev', {}, VPRoute.playlist);
@@ -182,23 +221,26 @@ const onAudioOnlyToggle = (): void => {
 };
 
 // ── 副作用のみ。描画は state 読み取りによる自動追跡に任せる ──
-state.onChange('audioOnly', () => void loadCurrentTrack());
-state.onChange('myVolume', (v) => Ubi.media.setVolume(v, SCREEN));
+state.onChange('audioOnly', (audioOnly) => {
+    screen.visible(!audioOnly);
+    void loadCurrentTrack();
+});
+state.onChange('myVolume', (v) => screen.volume(v));
 
 // ── レンダリング（自動追跡: MediaState 通知で再描画） ─────
 export default function ControlsView() {
     const track = state.local.currentTrack;
     const media = state.local.mediaState;
     const thumb = track ? thumbnailUrl(track.id) : '';
-    const ct = currentTime();
+    const ct = mediaPosition(media);
     const duration = media?.duration ?? 0;
     const progress = duration > 0 ? (ct / duration) * 100 : 0;
-    const isLive = media?.isLive ?? track?.mode === 'live';
-    const isLoading = state.local.isLoading || media?.status === 'loading';
-    const errorMessage = media?.error?.message || state.local.errorMessage;
+    const isLive = mediaIsLive(media, track?.mode === 'live');
+    const screenMissing = state.local.screenMissing;
+    const isLoading = !screenMissing && (state.local.isLoading || media?.status === 'loading');
+    const errorMessage =
+        mediaErrorText(media?.error) || state.local.errorMessage || (screenMissing ? NOT_CONNECTED_TEXT : '');
     const volume = state.local.myVolume;
-    const VolumeIcon =
-        volume === 0 ? VolumeMuteIcon : volume < 0.3 ? VolumeLowIcon : volume < 0.7 ? VolumeMediumIcon : VolumeHighIcon;
     const LoopIconComp = state.local.loop === 'one' ? RepeatOneIcon : RepeatIcon;
     const isPlaying = isMediaPlaying(media);
     const empty = state.local.totalTracks === 0;
@@ -356,7 +398,7 @@ export default function ControlsView() {
                             alignItems: 'center',
                         }}
                     >
-                        <VolumeIcon size={16} />
+                        <VolumeIcon volume={volume} size={16} />
                     </span>
                     <input
                         type="range"
@@ -442,11 +484,10 @@ VPEvents.on('vp:track:current', ({ track, index, total }) => {
     }
 });
 
-let handledEndedRevision = 0;
-/** 自動再生を済ませた読み込み（同じ読み込みで二度再生しない）。 */
-let autoplayedLoadId: string | null = null;
-VPEvents.on('media:stateChange', (mediaState) => {
-    if (mediaState.targetId !== SCREEN) return;
+/** 次のトラックへ進めた終わり（timeline の revision）と、自動再生を済ませた読み込み（同じものを二度扱わない）。 */
+const handled = { endedRevision: 0, autoplayedLoadId: null as string | null };
+VPEvents.on('vp:screen:state', (mediaState) => {
+    heardFromScreen();
     const track = state.local.currentTrack;
     if (track && mediaState.source?.id && mediaState.source.id !== mediaIdFor(track)) return;
     state.batch(() => {
@@ -460,32 +501,39 @@ VPEvents.on('media:stateChange', (mediaState) => {
         mediaState.status === 'ready' &&
         mediaState.timeline?.revision === 1 &&
         mediaState.loadId !== null &&
-        mediaState.loadId !== autoplayedLoadId
+        mediaState.loadId !== handled.autoplayedLoadId
     ) {
-        autoplayedLoadId = mediaState.loadId;
-        Ubi.media.play(SCREEN);
+        handled.autoplayedLoadId = mediaState.loadId;
+        screen.play();
     }
     const timeline = mediaState.timeline;
     if (
         timeline?.phase === 'ended' &&
-        timeline.revision > handledEndedRevision &&
+        timeline.revision > handled.endedRevision &&
         timeline.updatedBy === Ubi.myUserId
     ) {
-        handledEndedRevision = timeline.revision;
+        handled.endedRevision = timeline.revision;
         onNext();
     }
 });
 
 VPEvents.on('vp:playback:stop', () => {
-    Ubi.media.pause(SCREEN);
-    Ubi.media.seek(0, SCREEN);
+    screen.pause();
+    screen.seek(0);
 });
 
 VPEvents.on('vp:track:replay', () => {
-    Ubi.media.seek(0, SCREEN);
-    Ubi.media.play(SCREEN);
+    screen.seek(0);
+    screen.play();
 });
 
-Ubi.media.setVolume(state.local.myVolume, SCREEN);
+// スクリーンが（後から起動した・参照を付け替えたので）操作を受け付けた: 設定と今のトラックを送り直す
+VPEvents.on('vp:screen:ready', () => {
+    heardFromScreen();
+    sendPreferences();
+    resendCurrentTrack();
+});
+
+sendPreferences();
 // プレイリストより後に起動したときのために、現トラックを問い合わせる
 VPEvents.emit('vp:track:request', {}, VPRoute.playlist);
